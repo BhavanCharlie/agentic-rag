@@ -1,0 +1,7 @@
+.venv/
+.env
+__pycache__/
+.ipynb_checkpoints/
+db/
+logs/*.jsonl
+crewai_flow*.html

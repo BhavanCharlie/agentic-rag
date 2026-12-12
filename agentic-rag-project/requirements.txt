@@ -1,0 +1,10 @@
+crewai
+crewai-tools
+langchain-community
+tavily-python
+python-dotenv
+pandas
+matplotlib
+jupyter
+ipykernel
+pypdf
