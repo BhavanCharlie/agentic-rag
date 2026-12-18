@@ -1,0 +1,6 @@
+# macOS
+.DS_Store
+
+# Local submission bundle (rebuilt from agentic-rag-project/)
+submission/
+*.zip

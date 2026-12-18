@@ -22,7 +22,7 @@ There is also a direct-LLM path for questions that need no retrieval. Every deci
 | `logs/trace_*.jsonl` | Structured trace, one JSON event per line, created when the notebook runs |
 | `logs/agentic_rag.log` | Human-readable application log |
 | `logs/trace_overview.png` | Routing chart and agent timeline |
-| `crewai_flow.html` | Interactive diagram of the Flow graph |
+| `flow_diagram/crewai_flow.html` | Interactive diagram of the Flow graph |
 
 ## Running it
 
@@ -103,7 +103,9 @@ All hand-offs go through the typed state object, so every input and output betwe
 | `flow_start` / `flow_end` | Flow | question; final route, path and answer |
 | `route_decision` | Router | route, reasoning, rewritten query |
 | `retrieval_start` | Flow | tool handed to the Retriever |
-| `agent_step` | CrewAI `step_callback` | thought, tool, tool input, observation |
+| `tool_call` / `tool_result` / `tool_error` | CrewAI event bus | tool name, input, output or error |
+| `agent_step` | CrewAI `step_callback` | the agent's final answer |
+| `grounding_check` | Flow (PDF path) | whether the tool was called, and which quotes were or weren't found in its output |
 | `task_complete` | CrewAI `task_callback` | task name and raw output |
 | `fallback` | Flow | why the PDF path fell back to the web |
 
@@ -129,8 +131,23 @@ LangGraph could implement the same graph with finer control over state. CrewAI n
 - **Router vs. Retriever choosing the tool.** Giving one agent both tools would make the Router redundant and the choice hard to trace. Building the Retriever with only the routed tool makes routing binding. The cost is that a wrong route is only corrected for `pdf` (by the web fallback), not for `web`.
 - **Misrouting on borderline questions.** A question such as "how many citations does the Transformer paper have?" mentions the paper but needs live data. Describing the PDF's contents in the Router's backstory helps, and the `NOT_FOUND_IN_PDF` fallback catches what the Router misses. The demo includes this case on purpose.
 - **Hallucination vs. coverage.** The Retriever is told to answer only from retrieved evidence and to cite it. Answers become more conservative, sometimes declining where a model could have guessed correctly.
+- **Prompts alone don't guarantee grounding.** In the first real run, the PDF answer about the optimizer included a "quote" ("learning rate of 0.0001") that does not appear in the paper. Two changes followed. First, the PDF instruction now requires a tool call and a word-for-word quote. Second, the Flow runs a programmatic `grounding_check` that scores every quoted phrase against the text the PDF tool actually returned, and records `grounded: yes/NO` in the results. The score is the share of the quote's three-word sequences (trigrams) that appear in the evidence. An exact-match version turned out to be too strict: it flagged real quotes that the model had shortened with "..." or rewritten in LaTeX. With trigram scoring, those real quotes scored 0.83–1.00, a paraphrase scored 0.44, and the invented quote scored 0.11, so the threshold is 0.75. The check can't prove that the whole answer is correct, only that its quotes are backed by the evidence. It makes fabricated quotes visible instead of silent.
+- **`step_callback` doesn't see tool calls.** In CrewAI 1.15, the agent `step_callback` only reports final answers. Tool calls are therefore captured from CrewAI's event bus (`ToolUsageStartedEvent` / `ToolUsageFinishedEvent`). Without this, the trace couldn't show whether the Retriever searched at all.
 - **LangChain tool inside CrewAI.** `TavilySearchResults` is a LangChain tool, and recent CrewAI agents need CrewAI tools, so it is wrapped in a small `BaseTool` subclass. The wrapper also trims results to `url` and `content` to keep the prompt small.
 - **Cost and latency.** Every question needs at least two LLM calls (Router and Retriever), plus embedding the PDF on the first run. `gpt-4o-mini` with `temperature=0` keeps runs cheap and repeatable. The timeline chart shows where the time goes. Usually it is the Retriever's tool loop.
 - **Chunking.** `PDFSearchTool`'s default chunking can split tables, such as the BLEU results table, across chunks. The Retriever's permission to search several times with different wording partly makes up for this. Custom chunk sizes would be the next improvement.
 - **Log volume.** Tool observations can be long, so each logged field is truncated to 600 characters. That is enough to trace the reasoning without bloating the JSONL file.
 - **Freshness vs. reproducibility.** Answers on the web path change over time, so re-running the notebook gives different web answers. PDF answers stay stable.
+
+## Evidence of a working run
+
+| What | Where |
+|---|---|
+| Executed notebook with all outputs | `agentic_rag.ipynb`; also `agentic_rag.html`, which opens in any browser |
+| Structured trace (one JSON event per line) | `logs/trace_*.jsonl` |
+| Human-readable log | `logs/agentic_rag.log` |
+| Routing chart and agent timeline | `logs/trace_overview.png` |
+| Interactive Flow diagram | `flow_diagram/crewai_flow.html` |
+| Screenshots of the local run | `screenshots/` |
+
+API keys are not included. To rerun, copy `.env.example` to `.env` and add your own keys.

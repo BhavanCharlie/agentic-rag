@@ -1,7 +1,14 @@
+# Environment and secrets
 .venv/
 .env
+
+# Python / Jupyter caches
 __pycache__/
 .ipynb_checkpoints/
 db/
-logs/*.jsonl
-crewai_flow*.html
+
+# Generated duplicates (the .ipynb already contains all outputs)
+agentic_rag.html
+
+# Verbose app log; the structured trace_*.jsonl and trace_overview.png are kept as evidence
+logs/agentic_rag.log

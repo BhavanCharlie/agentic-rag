@@ -68,7 +68,7 @@ Then copy `.env.example` to `.env` and set `OPENAI_API_KEY` and `TAVILY_API_KEY`
 """)
 
 code(r"""
-import os, json, time, uuid, logging, warnings
+import os, re, json, time, uuid, logging, warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional, Type
@@ -116,8 +116,10 @@ md("""
 `TraceLogger` records every event in a run as one JSON line:
 
 * **`route_decision`**: the Router's structured output (route, reasoning, rewritten query)
-* **`agent_step`**: each Retriever step from CrewAI's `step_callback` (thought, tool, tool input, observation)
+* **`tool_call` / `tool_result` / `tool_error`**: every tool invocation, from CrewAI's event bus (tool name, input, output)
+* **`agent_step`**: each agent's final answer, from CrewAI's `step_callback`
 * **`task_complete`**: each finished task from `task_callback`
+* **`grounding_check`**: whether every quote in a PDF answer appears in what the PDF tool returned
 * **`flow_*` / `fallback`**: orchestration events from the Flow itself
 
 Events go to `logs/trace_<timestamp>.jsonl` and also to a Python `logging` file (`logs/agentic_rag.log`).
@@ -188,15 +190,51 @@ class TraceLogger:
             )
         return _cb
 
+    ROLE_NAMES = {"Query Router": "Router Agent", "Retriever": "Retriever Agent"}
+
     def task_callback(self, output):
+        role = str(getattr(output, "agent", "?")).strip()
         self.log(
-            str(getattr(output, "agent", "?")).strip(), "task_complete",
+            self.ROLE_NAMES.get(role, role), "task_complete",
             task=getattr(output, "name", None) or _clip(getattr(output, "description", ""), 120),
             output=getattr(output, "raw", str(output)),
         )
 
 
 tracer = TraceLogger(LOG_DIR)
+tracer.tool_outputs = {}   # run_id -> full (unclipped) tool outputs, used by the grounding check
+
+
+# CrewAI event bus: tool calls ----------------------------------------------
+# step_callback only reports each agent's final answer, so tool calls are
+# captured from CrewAI's event bus, which fires on every tool invocation.
+from crewai.events import crewai_event_bus
+from crewai.events.types.tool_usage_events import (
+    ToolUsageStartedEvent, ToolUsageFinishedEvent, ToolUsageErrorEvent,
+)
+
+
+def _agent_name(event) -> str:
+    role = (event.agent_role or "").strip()
+    return TraceLogger.ROLE_NAMES.get(role, role or "?")
+
+
+@crewai_event_bus.on(ToolUsageStartedEvent)
+def _on_tool_started(source, event):
+    tracer.log(_agent_name(event), "tool_call", tool=event.tool_name, tool_input=event.tool_args)
+
+
+@crewai_event_bus.on(ToolUsageFinishedEvent)
+def _on_tool_finished(source, event):
+    tracer.tool_outputs.setdefault(tracer.run_id, []).append(str(event.output))
+    tracer.log(_agent_name(event), "tool_result", tool=event.tool_name, observation=event.output)
+
+
+@crewai_event_bus.on(ToolUsageErrorEvent)
+def _on_tool_error(source, event):
+    tracer.log(_agent_name(event), "tool_error", tool=event.tool_name, error=event.error)
+
+
 print("Trace file:", tracer.path)
 """)
 
@@ -309,10 +347,13 @@ route_task = Task(
 
 RETRIEVER_INSTRUCTIONS = {
     "pdf": (
-        "Use the PDF search tool (search several times with different phrasings if the first "
-        "results are weak). Answer ONLY from the retrieved passages. Cite them as "
-        "'Source: Attention Is All You Need (PDF)' and quote the key phrase you relied on. "
-        "If the passages do not contain the answer, reply with exactly NOT_FOUND_IN_PDF."
+        "You MUST call the PDF search tool before answering; never answer from memory. "
+        "Search several times with different phrasings if the first results are weak. "
+        "Answer ONLY from the retrieved passages. Cite them as "
+        "'Source: Attention Is All You Need (PDF)' and include one short quote in double "
+        "quotes that is copied word for word from the tool output (do not paraphrase "
+        "inside the quotes). If the passages do not contain the answer, reply with "
+        "exactly NOT_FOUND_IN_PDF."
     ),
     "web": (
         "Use the web_search tool. Answer ONLY from the search results. Prefer the most "
@@ -377,6 +418,7 @@ class RAGState(BaseModel):
     route_reasoning: str = ""
     search_query: str = ""
     retrieval_path: str = ""   # path that actually produced the answer (may differ after fallback)
+    grounded: str = "n/a"      # pdf path only: did every quote match the retrieved passages?
     answer: str = ""
 
 
@@ -387,6 +429,46 @@ def run_retriever(route: str, state: RAGState) -> str:
     tracer.log("Retriever Agent", "retrieval_start", route=route, search_query=state.search_query)
     result = crew.kickoff(inputs={"question": state.question, "search_query": state.search_query})
     return result.raw.strip()
+
+
+SUPPORT_THRESHOLD = 0.75   # share of a quote's word trigrams that must appear in the evidence
+SOURCE_TITLES = {"attention is all you need"}
+
+
+def _norm(text: str) -> str:
+    # Lower-case, drop LaTeX commands and punctuation, and collapse whitespace,
+    # so PDF line breaks and maths formatting don't break matching.
+    text = re.sub(r"\\[a-zA-Z]+", " ", text)
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
+
+def _trigrams(words: list[str]) -> set[str]:
+    return {" ".join(words[i:i + 3]) for i in range(len(words) - 2)}
+
+
+def quote_support(quote: str, evidence_trigrams: set[str]) -> float:
+    # 1.0 = every word trigram of the quote is in the evidence (verbatim); low = paraphrase or invented.
+    fragments = [f for f in re.split(r"\.\.\.|…", quote) if len(f.split()) >= 3]  # allow "..." elisions
+    grams = set().union(*(_trigrams(_norm(f).split()) for f in fragments)) if fragments else set()
+    return len(grams & evidence_trigrams) / len(grams) if grams else 0.0
+
+
+def grounding_check(answer: str) -> dict:
+    # Checks that every quoted phrase in a PDF answer is backed by what the PDF tool returned.
+    evidence = _norm(" ".join(tracer.tool_outputs.get(tracer.run_id, [])))
+    evidence_trigrams = _trigrams(evidence.split())
+    quotes = [q for q in re.findall(r'"([^"]{12,})"', answer) if _norm(q) not in SOURCE_TITLES]
+    scores = {q: round(quote_support(q, evidence_trigrams), 2) for q in quotes}
+    unverified = [q for q, s in scores.items() if s < SUPPORT_THRESHOLD]
+    result = {
+        "tool_called": bool(evidence),
+        "quotes": len(quotes),
+        "support_scores": list(scores.values()),
+        "unverified": unverified,
+        "grounded": bool(evidence) and bool(quotes) and not unverified,
+    }
+    tracer.log("Flow", "grounding_check", **result)
+    return result
 
 
 class AgenticRAGFlow(Flow[RAGState]):
@@ -417,6 +499,7 @@ class AgenticRAGFlow(Flow[RAGState]):
             answer = run_retriever("web", self.state)
         else:
             self.state.retrieval_path = "pdf"
+            self.state.grounded = "yes" if grounding_check(answer)["grounded"] else "NO"
         self.state.answer = answer
 
     @listen("web")
@@ -432,7 +515,8 @@ class AgenticRAGFlow(Flow[RAGState]):
     @listen(or_(answer_from_pdf, answer_from_web, answer_direct))
     def finalize(self):
         tracer.log("Flow", "flow_end", route=self.state.route,
-                   retrieval_path=self.state.retrieval_path, answer=self.state.answer)
+                   retrieval_path=self.state.retrieval_path, grounded=self.state.grounded,
+                   answer=self.state.answer)
         return self.state.answer
 
 
@@ -448,6 +532,7 @@ def ask(question: str) -> dict:
         "question": question,
         "route": s.route,
         "retrieval_path": s.retrieval_path,
+        "grounded": s.grounded,
         "route_reasoning": s.route_reasoning,
         "search_query": s.search_query,
         "answer": s.answer,
@@ -456,13 +541,17 @@ def ask(question: str) -> dict:
 """)
 
 md("""
-The Flow's graph can be exported as an interactive HTML diagram (`crewai_flow.html`). Open it in a browser to see the router branches.
+The Flow's graph can be exported as an interactive HTML diagram. CrewAI renders it into a temp folder, so the cell copies it to `flow_diagram/crewai_flow.html`. Open that file in a browser to see the router branches.
 """)
 
 code(r"""
+import shutil
+
 try:
-    AgenticRAGFlow().plot("crewai_flow")
-    print("Saved crewai_flow.html")
+    tmp_html = Path(AgenticRAGFlow().plot("crewai_flow.html", show=False))
+    FLOW_DIR = PROJECT_DIR / "flow_diagram"
+    shutil.copytree(tmp_html.parent, FLOW_DIR, dirs_exist_ok=True)  # html + its css/js
+    print("Saved", FLOW_DIR / tmp_html.name)
 except Exception as e:  # plotting is optional
     print("Flow plot skipped:", e)
 """)
@@ -496,7 +585,7 @@ for q in DEMO_QUESTIONS:
     results.append(r)
     display(Markdown(
         f"### Q: {q}\n"
-        f"**Route:** `{r['route']}` → **path used:** `{r['retrieval_path']}`  ·  {r['seconds']} s  \n"
+        f"**Route:** `{r['route']}` → **path used:** `{r['retrieval_path']}`  ·  grounded: `{r['grounded']}`  ·  {r['seconds']} s  \n"
         f"**Router reasoning:** {r['route_reasoning']}  \n"
         f"**Search query:** `{r['search_query']}`\n\n"
         f"{r['answer']}\n\n---"
@@ -522,7 +611,7 @@ code(r"""
 import pandas as pd
 
 pd.set_option("display.max_colwidth", 120)
-summary = pd.DataFrame(results)[["run_id", "question", "route", "retrieval_path", "search_query", "seconds"]]
+summary = pd.DataFrame(results)[["run_id", "question", "route", "retrieval_path", "grounded", "search_query", "seconds"]]
 summary
 """)
 
@@ -534,7 +623,7 @@ Each row is one logged interaction, either between agents or between an agent an
 
 code(r"""
 trace = pd.DataFrame(tracer.events)
-cols = ["run_id", "agent", "event", "route", "step_type", "tool", "tool_input", "thought", "reasoning", "observation", "output"]
+cols = ["run_id", "agent", "event", "route", "tool", "tool_input", "reasoning", "observation", "grounded", "output"]
 trace_view = trace[[c for c in cols if c in trace.columns]].fillna("")
 trace_view.head(60)
 """)
@@ -555,8 +644,13 @@ def narrate(run_id: str) -> str:
             lines.append(f"1. **Router Agent** chose **`{e['route']}`**: {e['reasoning']} (query: `{e['search_query']}`)")
         elif k == "retrieval_start":
             lines.append(f"1. **Flow** handed the question to the **Retriever Agent** with the `{e['route']}` tool")
-        elif k == "agent_step" and a == "Retriever Agent" and e.get("tool"):
-            lines.append(f"1. **Retriever Agent** called `{e['tool']}` with `{_clip(e['tool_input'], 120)}`")
+        elif k == "tool_call":
+            lines.append(f"1. **{a}** called `{e['tool']}` with `{_clip(e['tool_input'], 120)}`")
+        elif k == "tool_error":
+            lines.append(f"1. **{a}**: tool `{e['tool']}` failed: {_clip(e['error'], 150)}")
+        elif k == "grounding_check":
+            status = "all quotes found in the retrieved passages" if e["grounded"] == "True" else f"NOT grounded (tool called: {e['tool_called']}, unverified quotes: {e['unverified']})"
+            lines.append(f"1. **Grounding check**: {status}")
         elif k == "fallback":
             lines.append(f"1. **Flow** fell back from `{e['from_route']}` to `{e['to_route']}`: {e['reason']}")
         elif k == "flow_end":
@@ -591,8 +685,9 @@ ax1.set_ylabel("questions")
 
 # Swim-lane timeline: one row per question, colored by agent
 colors = {"Router Agent": "#4C72B0", "Retriever Agent": "#55A868", "Flow": "#8172B2"}
-markers = {"route_decision": "D", "agent_step": "o", "task_complete": "s",
-           "retrieval_start": ">", "fallback": "X", "flow_start": "|", "flow_end": "|"}
+markers = {"route_decision": "D", "tool_call": "o", "tool_result": ".", "task_complete": "s",
+           "retrieval_start": ">", "fallback": "X", "grounding_check": "*",
+           "flow_start": "|", "flow_end": "|"}
 for i, rid in enumerate(summary["run_id"]):
     ev = trace[trace["run_id"] == rid]
     t0 = ev["t"].min()
@@ -607,7 +702,7 @@ ax2.set_xlabel("seconds since question received")
 ax2.set_title("Agent activity timeline")
 for name, c in colors.items():
     ax2.scatter([], [], color=c, label=name)
-for name, m in [("route decision", "D"), ("tool step", "o"), ("task done", "s"), ("fallback", "X")]:
+for name, m in [("route decision", "D"), ("tool call", "o"), ("task done", "s"), ("grounding check", "*"), ("fallback", "X")]:
     ax2.scatter([], [], color="black", marker=m, label=name)
 ax2.legend(loc="lower right", fontsize=8)
 
